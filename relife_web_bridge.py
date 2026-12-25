@@ -544,6 +544,81 @@ async def _dispatch_event(bot: commands.Bot, ev: Dict[str, Any]) -> bool:
     return True
 
 
+async def sync_daily_discord_invite(bot: commands.Bot) -> Tuple[bool, str]:
+    """Creates a fresh 25-hour Discord server invite and pushes it to the ReLife website."""
+    cfg = _get_cfg()
+    if not cfg.get("secret"):
+        return False, "Bot bridge secret not configured."
+
+    guild: Optional[discord.Guild] = None
+    ch_id = int(cfg.get("release_channel_id") or DEFAULT_RELEASE_CHANNEL_ID)
+    rel_ch = bot.get_channel(ch_id)
+    if rel_ch is not None and hasattr(rel_ch, "guild"):
+        guild = rel_ch.guild
+    if guild is None and bot.guilds:
+        guild = bot.guilds[0]
+    if guild is None:
+        return False, "Bot is not in any Discord server."
+
+    target_ch = None
+    candidates = [
+        getattr(guild, "rules_channel", None),
+        getattr(guild, "system_channel", None),
+        getattr(guild, "public_updates_channel", None),
+        rel_ch if isinstance(rel_ch, discord.TextChannel) else None,
+        *list(guild.text_channels),
+    ]
+    me = guild.me or guild.get_member(bot.user.id) if bot.user else None
+    for ch in candidates:
+        if ch is None or not isinstance(ch, discord.TextChannel):
+            continue
+        perms = ch.permissions_for(me) if me else None
+        if perms is None or perms.create_instant_invite:
+            target_ch = ch
+            break
+    if target_ch is None:
+        return False, f"No channel with Create Invite permission in {guild.name}."
+
+    try:
+        # 25h lifetime gives a 1-hour overlap buffer before the next daily 24h refresh
+        invite = await target_ch.create_invite(
+            max_age=25 * 3600,
+            max_uses=0,
+            unique=True,
+            reason="ReLife Website daily auto-refreshed server invite",
+        )
+    except Exception as e:
+        return False, f"Failed creating Discord invite: {e}"
+
+    status, data = await api_call({
+        "action": "updateDiscordInvite",
+        "inviteUrl": invite.url,
+        "serverName": guild.name,
+    })
+    if status == 200 and data.get("ok"):
+        print(f"🔗 [relife_web_bridge] Synced daily Discord invite -> {invite.url} ({guild.name})")
+        return True, invite.url
+    return False, str(data.get("message") or data.get("error") or f"HTTP {status}")
+
+
+@tasks.loop(hours=24)
+async def _daily_invite_refresher():
+    if _BOT is None or not _BOT.is_ready():
+        return
+    cfg = _get_cfg()
+    if not cfg.get("secret"):
+        return
+    ok, info = await sync_daily_discord_invite(_BOT)
+    if not ok:
+        print(f"[relife_web_bridge] Daily invite refresh skipped/failed: {info}")
+
+
+@_daily_invite_refresher.before_loop
+async def _before_daily_invite():
+    if _BOT is not None:
+        await _BOT.wait_until_ready()
+
+
 @tasks.loop(seconds=10)
 async def _outbox_poller():
     if _BOT is None or not _BOT.is_ready():
@@ -1044,6 +1119,19 @@ def register(bot: commands.Bot) -> None:
         else:
             await interaction.followup.send(f"❌ {data.get('message') or data.get('error') or 'Owner role required.'}", ephemeral=True)
 
+    @bot.tree.command(name="refreshinvite", description="[Admin] Generate a fresh 24h Discord server invite and sync it to the ReLife website")
+    @app_commands.default_permissions(manage_guild=True)
+    async def cmd_refreshinvite(interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        ok, info = await sync_daily_discord_invite(bot)
+        if ok:
+            await interaction.followup.send(
+                f"✅ Fresh 24-hour invite synced to the ReLife website topbar!\n🔗 {info}",
+                ephemeral=True,
+            )
+        else:
+            await interaction.followup.send(f"❌ {info}", ephemeral=True)
+
     @bot.tree.command(name="setwebbridge", description="[Admin] Connect this bot to the ReLife website using your bridge secret")
     @app_commands.describe(secret="Your Vercel BOT_BRIDGE_SECRET or ADMIN_API_SECRET", site_url="Website URL (default: https://relife-app-seven.vercel.app)")
     @app_commands.default_permissions(administrator=True)
@@ -1057,6 +1145,10 @@ def register(bot: commands.Bot) -> None:
         if status == 200 and data.get("ok"):
             if not _outbox_poller.is_running():
                 _outbox_poller.start()
+            if not _daily_invite_refresher.is_running():
+                _daily_invite_refresher.start()
+            else:
+                await sync_daily_discord_invite(bot)
             await interaction.followup.send(
                 f"✅ Connected to **{cfg['site_url']}**!\n"
                 f"Detected live app: `v{data.get('liveVersion') or '—'}` • GitHub: `v{data.get('githubLatestVersion') or '—'}`\n"
@@ -1081,5 +1173,7 @@ async def ensure_started(bot: commands.Bot) -> None:
     _CONFIG.update(cfg)
     if not _outbox_poller.is_running():
         _outbox_poller.start()
+    if not _daily_invite_refresher.is_running():
+        _daily_invite_refresher.start()
     status_txt = "configured & polling" if cfg.get("secret") else "awaiting /setwebbridge or RELIFE_BOT_SECRET env var"
     print(f"🌐 [relife_web_bridge] Ready ({status_txt} -> {cfg.get('site_url')}).")
