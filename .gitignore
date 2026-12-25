@@ -1,0 +1,31 @@
+# Python & Bot-Hosting caches / local packages
+.cache/
+.local/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+
+# Secrets & runtime bot config (never commit!)
+.env
+.env.*
+bridge_config.json
+relife_web_config.json
+
+# Live runtime JSON databases (preserved on Bot-Hosting across git pulls)
+closed_tickets.json
+cut_tickets.json
+extend_pending.json
+ongoing_panels.json
+panels.json
+payments.json
+queue.json
+reminders.json
+slots.json
+slot_messages.json
+ticket_owners.json
+vouches.json
+vouch_reminders.json
+webhook_channels.json
