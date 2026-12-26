@@ -26,12 +26,18 @@ import discord
 from discord import app_commands, ui
 from discord.ext import commands, tasks
 
+try:
+    from live_relay import LiveRelayServer
+except Exception:
+    LiveRelayServer = None
+
 CONFIG_FILE = "relife_web_config.json"
 DEFAULT_SITE_URL = "https://relife-app-seven.vercel.app"
 DEFAULT_RELEASE_CHANNEL_ID = 1585655471732293733
 
 _BOT: Optional[commands.Bot] = None
 _SESSION: Optional[aiohttp.ClientSession] = None
+_RELAY: Optional[Any] = None
 _STARTED = False
 _CONFIG: Dict[str, Any] = {}
 
@@ -1149,6 +1155,8 @@ def register(bot: commands.Bot) -> None:
                 _daily_invite_refresher.start()
             else:
                 await sync_daily_discord_invite(bot)
+            if _RELAY is not None and getattr(_RELAY, "public_url", ""):
+                await _publish_live_relay_url(_RELAY.public_url)
             await interaction.followup.send(
                 f"✅ Connected to **{cfg['site_url']}**!\n"
                 f"Detected live app: `v{data.get('liveVersion') or '—'}` • GitHub: `v{data.get('githubLatestVersion') or '—'}`\n"
@@ -1162,8 +1170,18 @@ def register(bot: commands.Bot) -> None:
             )
 
 
+async def _publish_live_relay_url(relay_url: str) -> bool:
+    if not relay_url:
+        return False
+    cfg = _get_cfg()
+    if not cfg.get("secret"):
+        return False
+    status, data = await api_call({"action": "updateLiveRelay", "relayUrl": relay_url})
+    return status == 200 and bool(data.get("ok"))
+
+
 async def ensure_started(bot: commands.Bot) -> None:
-    global _STARTED, _BOT
+    global _STARTED, _BOT, _RELAY
     _BOT = bot
     if _STARTED:
         return
@@ -1175,5 +1193,14 @@ async def ensure_started(bot: commands.Bot) -> None:
         _outbox_poller.start()
     if not _daily_invite_refresher.is_running():
         _daily_invite_refresher.start()
+    if LiveRelayServer is not None and _RELAY is None:
+        _RELAY = LiveRelayServer(
+            get_secret=lambda: _get_cfg().get("secret", ""),
+            publish_relay_url=_publish_live_relay_url,
+        )
+        try:
+            await _RELAY.start()
+        except Exception as e:
+            print(f"[relife_web_bridge] Live relay failed to start: {e}")
     status_txt = "configured & polling" if cfg.get("secret") else "awaiting /setwebbridge or RELIFE_BOT_SECRET env var"
     print(f"🌐 [relife_web_bridge] Ready ({status_txt} -> {cfg.get('site_url')}).")

@@ -29,3 +29,5 @@ ticket_owners.json
 vouches.json
 vouch_reminders.json
 webhook_channels.json
+
+.bin/
