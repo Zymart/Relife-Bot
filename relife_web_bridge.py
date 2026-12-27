@@ -32,14 +32,27 @@ except Exception:
     LiveRelayServer = None
 
 CONFIG_FILE = "relife_web_config.json"
+DEAL_WEBHOOKS_FILE = "relife_deal_webhooks.json"
 DEFAULT_SITE_URL = "https://relife-app-seven.vercel.app"
 DEFAULT_RELEASE_CHANNEL_ID = 1585655471732293733
+DEFAULT_WEBHOOK_BASE_CHANNEL_ID = 1393817548998443109
+FALLBACK_WEB_CATEGORY_IDS = [
+    1381795248547827762,
+    1569659371472953474,
+    1570428378903740416,
+    1571449981783777280,
+    1571450026528604250,
+]
+MAX_STORED_WEBHOOK_MESSAGES = 50
 
 _BOT: Optional[commands.Bot] = None
 _SESSION: Optional[aiohttp.ClientSession] = None
 _RELAY: Optional[Any] = None
 _STARTED = False
 _CONFIG: Dict[str, Any] = {}
+_DEAL_WEBHOOKS: Dict[str, Dict[str, Any]] = {}
+_WEBHOOK_ID_TO_DEAL: Dict[str, str] = {}
+_CHANNEL_ID_TO_DEAL: Dict[str, str] = {}
 
 
 def _load_config() -> Dict[str, Any]:
@@ -91,6 +104,353 @@ def _get_cfg() -> Dict[str, Any]:
     if not _CONFIG:
         _CONFIG = _load_config()
     return _CONFIG
+
+
+# =============================================================================
+# Zero-Vercel-Cost Dedicated Transaction Webhook Store & Discord Sync
+# Strictly 1-to-1 isolated per `dealId` (1 dedicated private Discord channel +
+# 1 dedicated Discord webhook per transaction chat).
+# =============================================================================
+
+def _rebuild_webhook_indexes() -> None:
+    _WEBHOOK_ID_TO_DEAL.clear()
+    _CHANNEL_ID_TO_DEAL.clear()
+    for deal_id, rec in _DEAL_WEBHOOKS.items():
+        if not isinstance(rec, dict) or rec.get("closed"):
+            continue
+        wh_id = str(rec.get("webhookId") or "").strip()
+        ch_id = str(rec.get("channelId") or "").strip()
+        if wh_id:
+            _WEBHOOK_ID_TO_DEAL[wh_id] = deal_id
+        if ch_id:
+            _CHANNEL_ID_TO_DEAL[ch_id] = deal_id
+
+
+def _load_deal_webhooks() -> None:
+    global _DEAL_WEBHOOKS
+    if not os.path.exists(DEAL_WEBHOOKS_FILE):
+        _DEAL_WEBHOOKS = {}
+        _rebuild_webhook_indexes()
+        return
+    try:
+        with open(DEAL_WEBHOOKS_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+            if isinstance(raw, dict):
+                _DEAL_WEBHOOKS = raw
+    except Exception as e:
+        print(f"[relife_web_bridge] Failed to load {DEAL_WEBHOOKS_FILE}: {e}")
+        _DEAL_WEBHOOKS = {}
+    _rebuild_webhook_indexes()
+
+
+def _save_deal_webhooks() -> None:
+    try:
+        tmp = DEAL_WEBHOOKS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(_DEAL_WEBHOOKS, f, indent=2)
+        os.replace(tmp, DEAL_WEBHOOKS_FILE)
+    except Exception as e:
+        print(f"[relife_web_bridge] Failed to save {DEAL_WEBHOOKS_FILE}: {e}")
+
+
+def _slug_channel(name: str, deal_id: str) -> str:
+    clean = re.sub(r"[^a-z0-9]+", "-", (name or "deal").lower()).strip("-")[:28]
+    if not clean:
+        clean = "deal"
+    return f"web-{clean}-{deal_id[:6]}"
+
+
+def _serialize_discord_message(deal_id: str, message: discord.Message) -> Dict[str, Any]:
+    embeds_out: List[Dict[str, Any]] = []
+    for e in (message.embeds or []):
+        color_hex = ""
+        try:
+            if e.color and getattr(e.color, "value", 0):
+                color_hex = f"#{int(e.color.value):06x}"
+        except Exception:
+            color_hex = ""
+        author_obj = None
+        if e.author and e.author.name:
+            author_obj = {
+                "name": str(e.author.name)[:256],
+                "iconUrl": str(e.author.icon_url or ""),
+                "url": str(e.author.url or ""),
+            }
+        footer_obj = None
+        if e.footer and e.footer.text:
+            footer_obj = {
+                "text": str(e.footer.text)[:512],
+                "iconUrl": str(e.footer.icon_url or ""),
+            }
+        fields_out = []
+        for fld in (e.fields or [])[:25]:
+            fields_out.append({
+                "name": str(fld.name or "")[:256],
+                "value": str(fld.value or "")[:1024],
+                "inline": bool(fld.inline),
+            })
+        ts_iso = ""
+        try:
+            if e.timestamp:
+                ts_iso = e.timestamp.astimezone(datetime.timezone.utc).isoformat()
+        except Exception:
+            ts_iso = ""
+        embeds_out.append({
+            "title": str(e.title or "")[:256],
+            "url": str(e.url or ""),
+            "description": str(e.description or "")[:4096],
+            "color": color_hex,
+            "author": author_obj,
+            "fields": fields_out,
+            "thumbnailUrl": str(e.thumbnail.url) if (e.thumbnail and e.thumbnail.url) else "",
+            "imageUrl": str(e.image.url) if (e.image and e.image.url) else "",
+            "footer": footer_obj,
+            "timestamp": ts_iso,
+        })
+
+    attachments_out = [
+        {
+            "name": str(a.filename or "file")[:120],
+            "url": str(a.url or ""),
+            "contentType": str(a.content_type or ""),
+        }
+        for a in (message.attachments or [])[:6]
+    ]
+
+    avatar_url = ""
+    try:
+        if message.author and message.author.display_avatar:
+            avatar_url = str(message.author.display_avatar.url)
+    except Exception:
+        avatar_url = ""
+
+    created_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    try:
+        if message.created_at:
+            created_iso = message.created_at.astimezone(datetime.timezone.utc).isoformat()
+    except Exception:
+        pass
+
+    return {
+        "id": str(message.id),
+        "dealId": deal_id,
+        "author": str(getattr(message.author, "display_name", None) or getattr(message.author, "name", None) or "Webhook")[:80],
+        "avatarUrl": avatar_url,
+        "content": str(message.content or "")[:2000],
+        "createdAt": created_iso,
+        "embeds": embeds_out,
+        "attachments": attachments_out,
+    }
+
+
+async def _resolve_webhook_target_category(bot: commands.Bot) -> Tuple[Optional[discord.Guild], Optional[discord.CategoryChannel], Dict[Any, discord.PermissionOverwrite]]:
+    base_id = int(os.getenv("RELIFE_WEBHOOK_CHANNEL_ID") or DEFAULT_WEBHOOK_BASE_CHANNEL_ID)
+    base_ch = bot.get_channel(base_id)
+    if base_ch is None:
+        try:
+            base_ch = await bot.fetch_channel(base_id)
+        except Exception:
+            base_ch = None
+
+    guild: Optional[discord.Guild] = getattr(base_ch, "guild", None)
+    if guild is None and bot.guilds:
+        guild = bot.guilds[0]
+    if guild is None:
+        return None, None, {}
+
+    category: Optional[discord.CategoryChannel] = None
+    if isinstance(base_ch, discord.CategoryChannel) and len(base_ch.channels) < 50:
+        category = base_ch
+    elif isinstance(base_ch, discord.TextChannel) and base_ch.category and len(base_ch.category.channels) < 50:
+        category = base_ch.category
+
+    if category is None:
+        for cid in FALLBACK_WEB_CATEGORY_IDS:
+            cat = guild.get_channel(cid)
+            if isinstance(cat, discord.CategoryChannel) and len(cat.channels) < 50:
+                category = cat
+                break
+
+    overwrites: Dict[Any, discord.PermissionOverwrite] = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=False),
+    }
+    if guild.me is not None:
+        overwrites[guild.me] = discord.PermissionOverwrite(
+            view_channel=True,
+            send_messages=True,
+            read_message_history=True,
+            manage_channels=True,
+            manage_webhooks=True,
+        )
+    # Preserve any staff/admin role view overrides from the reference channel
+    if base_ch is not None and hasattr(base_ch, "overwrites"):
+        for target, perm in base_ch.overwrites.items():
+            if target == guild.default_role or target == guild.me:
+                continue
+            if perm.view_channel is True:
+                overwrites[target] = perm
+
+    return guild, category, overwrites
+
+
+async def _create_deal_webhook(deal_id: str, deal_name: str, actor_uid: str) -> Dict[str, Any]:
+    existing = _DEAL_WEBHOOKS.get(deal_id)
+    if existing and not existing.get("closed") and existing.get("webhookUrl"):
+        return {
+            "ok": True,
+            "exists": True,
+            "closed": False,
+            "dealId": deal_id,
+            "channelId": str(existing.get("channelId") or ""),
+            "webhookId": str(existing.get("webhookId") or ""),
+            "webhookUrl": str(existing.get("webhookUrl") or ""),
+            "messages": list(existing.get("messages") or []),
+        }
+
+    if _BOT is None or not _BOT.is_ready():
+        return {"ok": False, "status": 503, "error": "Discord bot is starting up. Retry in a moment."}
+
+    guild, category, overwrites = await _resolve_webhook_target_category(_BOT)
+    if guild is None:
+        return {"ok": False, "status": 503, "error": "Bot is not connected to the Discord server."}
+
+    ch_name = _slug_channel(deal_name, deal_id)
+    try:
+        new_ch = await guild.create_text_channel(
+            name=ch_name,
+            category=category,
+            overwrites=overwrites,
+            topic=f"Dedicated ReLife transaction webhook channel for deal {deal_id}",
+            reason=f"ReLife Website Create Webhook for deal {deal_id}",
+        )
+        wh = await new_ch.create_webhook(
+            name=f"ReLife-{deal_id[:8]}",
+            reason=f"Dedicated webhook for ReLife transaction {deal_id}",
+        )
+    except Exception as e:
+        print(f"[relife_web_bridge] Failed creating deal webhook for {deal_id}: {e}")
+        return {"ok": False, "status": 500, "error": f"Discord channel/webhook creation failed: {e}"}
+
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    rec = {
+        "dealId": deal_id,
+        "dealName": (deal_name or "")[:100],
+        "channelId": str(new_ch.id),
+        "channelName": new_ch.name,
+        "webhookId": str(wh.id),
+        "webhookUrl": wh.url,
+        "createdAt": now_iso,
+        "createdBy": actor_uid,
+        "closed": False,
+        "messages": list(existing.get("messages") or []) if existing else [],
+    }
+    _DEAL_WEBHOOKS[deal_id] = rec
+    _rebuild_webhook_indexes()
+    _save_deal_webhooks()
+
+    try:
+        await new_ch.send(
+            f"🔗 **Dedicated ReLife Transaction Webhook Ready**\n"
+            f"Deal: **{deal_name or deal_id[:8]}** (`{deal_id}`)\n"
+            f"Any message or embed sent to this webhook streams live to ONLY this transaction's Webhook tab."
+        )
+    except Exception:
+        pass
+
+    if _RELAY is not None:
+        await _RELAY.push_deal_webhook_status(
+            deal_id,
+            {"type": "ready", "exists": True, "closed": False, "channelId": str(new_ch.id)},
+        )
+
+    print(f"🔗 [relife_web_bridge] Created dedicated channel #{new_ch.name} ({new_ch.id}) + webhook {wh.id} for deal {deal_id}")
+    return {
+        "ok": True,
+        "exists": True,
+        "closed": False,
+        "dealId": deal_id,
+        "channelId": str(new_ch.id),
+        "webhookId": str(wh.id),
+        "webhookUrl": wh.url,
+        "messages": rec["messages"],
+    }
+
+
+async def _delete_deal_webhook(deal_id: str) -> Dict[str, Any]:
+    rec = _DEAL_WEBHOOKS.get(deal_id)
+    if not rec:
+        return {"ok": True, "exists": False, "closed": True, "dealId": deal_id}
+    wh_id = str(rec.get("webhookId") or "").strip()
+    ch_id = str(rec.get("channelId") or "").strip()
+    if _BOT is not None and _BOT.is_ready() and ch_id.isdigit() and wh_id.isdigit():
+        try:
+            ch = _BOT.get_channel(int(ch_id)) or await _BOT.fetch_channel(int(ch_id))
+            if isinstance(ch, discord.TextChannel):
+                for wh in await ch.webhooks():
+                    if str(wh.id) == wh_id:
+                        await wh.delete(reason=f"ReLife transaction {deal_id} ended")
+                        break
+        except Exception as e:
+            print(f"[relife_web_bridge] Webhook cleanup warning for {deal_id}: {e}")
+    rec["closed"] = True
+    rec["webhookUrl"] = ""
+    _rebuild_webhook_indexes()
+    _save_deal_webhooks()
+    if _RELAY is not None:
+        await _RELAY.push_deal_webhook_status(
+            deal_id,
+            {"type": "closed", "exists": True, "closed": True, "channelId": ch_id},
+        )
+    return {"ok": True, "exists": True, "closed": True, "dealId": deal_id}
+
+
+async def _get_deal_webhook_info(deal_id: str, can_manage: bool) -> Dict[str, Any]:
+    rec = _DEAL_WEBHOOKS.get(deal_id)
+    if not rec:
+        return {
+            "ok": True,
+            "exists": False,
+            "closed": False,
+            "dealId": deal_id,
+            "channelId": "",
+            "messages": [],
+        }
+    out: Dict[str, Any] = {
+        "ok": True,
+        "exists": True,
+        "closed": bool(rec.get("closed")),
+        "dealId": deal_id,
+        "channelId": str(rec.get("channelId") or ""),
+        "channelName": str(rec.get("channelName") or ""),
+        "createdAt": str(rec.get("createdAt") or ""),
+        "messages": list(rec.get("messages") or []),
+    }
+    if can_manage and not rec.get("closed") and rec.get("webhookUrl"):
+        out["webhookUrl"] = str(rec["webhookUrl"])
+    return out
+
+
+async def _handle_discord_webhook_message(message: discord.Message) -> None:
+    if not message.webhook_id:
+        return
+    wh_id = str(message.webhook_id)
+    ch_id = str(message.channel.id)
+    deal_id = _WEBHOOK_ID_TO_DEAL.get(wh_id)
+    # Strict 1-to-1 verification: message MUST come from the exact webhook AND channel bound to this deal!
+    if not deal_id or _CHANNEL_ID_TO_DEAL.get(ch_id) != deal_id:
+        return
+    rec = _DEAL_WEBHOOKS.get(deal_id)
+    if not rec or rec.get("closed"):
+        return
+    serialized = _serialize_discord_message(deal_id, message)
+    msgs = list(rec.get("messages") or [])
+    msgs.append(serialized)
+    if len(msgs) > MAX_STORED_WEBHOOK_MESSAGES:
+        msgs = msgs[-MAX_STORED_WEBHOOK_MESSAGES:]
+    rec["messages"] = msgs
+    _save_deal_webhooks()
+    if _RELAY is not None:
+        await _RELAY.push_deal_webhook_message(deal_id, serialized)
 
 
 async def _get_http() -> aiohttp.ClientSession:
@@ -661,6 +1021,14 @@ def register(bot: commands.Bot) -> None:
     global _BOT
     _BOT = bot
     _load_config()
+    _load_deal_webhooks()
+
+    @bot.listen("on_message")
+    async def _on_deal_webhook_message(message: discord.Message):
+        try:
+            await _handle_discord_webhook_message(message)
+        except Exception as e:
+            print(f"[relife_web_bridge] on_message webhook relay error: {e}")
 
     # ---------- USER COMMANDS (DM-First!) ----------
 
@@ -1189,6 +1557,7 @@ async def ensure_started(bot: commands.Bot) -> None:
     bot.add_dynamic_items(DeltaKeyDmButton, OrderApproveButton, OrderRejectButton)
     cfg = _load_config()
     _CONFIG.update(cfg)
+    _load_deal_webhooks()
     if not _outbox_poller.is_running():
         _outbox_poller.start()
     if not _daily_invite_refresher.is_running():
@@ -1197,6 +1566,9 @@ async def ensure_started(bot: commands.Bot) -> None:
         _RELAY = LiveRelayServer(
             get_secret=lambda: _get_cfg().get("secret", ""),
             publish_relay_url=_publish_live_relay_url,
+            on_create_deal_webhook=_create_deal_webhook,
+            on_delete_deal_webhook=_delete_deal_webhook,
+            on_get_deal_webhook=_get_deal_webhook_info,
         )
         try:
             await _RELAY.start()

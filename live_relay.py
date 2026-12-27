@@ -31,8 +31,10 @@ import aiohttp
 from aiohttp import web
 
 MAX_VIEWERS_PER_ROOM = 3
+MAX_WEBHOOK_VIEWERS_PER_DEAL = 10
 MAX_FRAME_BYTES = 512 * 1024  # 512 KB hard cap per JPEG frame
 TRYCLOUDFLARE_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
+DEAL_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 
 
 def _b64url_decode(data: str) -> bytes:
@@ -68,6 +70,50 @@ def verify_live_token(token: str, secret: str, expected_role: str) -> Optional[D
     return payload
 
 
+def verify_deal_webhook_token(token: str, secret: str) -> Optional[Dict[str, Any]]:
+    """Verify HMAC-SHA256 stateless token strictly scoped to ONE transaction `dealId`."""
+    if not token or not secret:
+        return None
+    parts = token.strip().split(".")
+    if len(parts) != 3 or parts[0] != "v1":
+        return None
+    body_b64, sig_hex = parts[1], parts[2]
+    expected_sig = hmac.new(secret.encode("utf-8"), f"v1.{body_b64}".encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected_sig, sig_hex):
+        return None
+    try:
+        payload = json.loads(_b64url_decode(body_b64).decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("role") != "deal_webhook":
+        return None
+    deal_id = str(payload.get("dealId") or "").strip().lower()
+    if not DEAL_ID_RE.fullmatch(deal_id):
+        return None
+    exp = float(payload.get("exp") or 0)
+    if exp <= time.time():
+        return None
+    return {
+        "role": "deal_webhook",
+        "dealId": deal_id,
+        "uid": str(payload.get("uid") or "")[:64],
+        "canManage": bool(payload.get("canManage")),
+        "dealName": str(payload.get("dealName") or "")[:100],
+        "exp": exp,
+    }
+
+
+def _cors_headers() -> Dict[str, str]:
+    return {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, X-Webhook-Token",
+        "Cache-Control": "no-store",
+    }
+
+
 @dataclass
 class DeviceRoom:
     room_id: str
@@ -84,10 +130,17 @@ class LiveRelayServer:
         self,
         get_secret: Callable[[], str],
         publish_relay_url: Callable[[str], Awaitable[bool]],
+        on_create_deal_webhook: Optional[Callable[[str, str, str], Awaitable[Dict[str, Any]]]] = None,
+        on_delete_deal_webhook: Optional[Callable[[str], Awaitable[Dict[str, Any]]]] = None,
+        on_get_deal_webhook: Optional[Callable[[str, bool], Awaitable[Dict[str, Any]]]] = None,
     ) -> None:
         self._get_secret = get_secret
         self._publish_relay_url = publish_relay_url
+        self._on_create_deal_webhook = on_create_deal_webhook
+        self._on_delete_deal_webhook = on_delete_deal_webhook
+        self._on_get_deal_webhook = on_get_deal_webhook
         self._rooms: Dict[str, DeviceRoom] = {}
+        self._webhook_viewers: Dict[str, Set[web.WebSocketResponse]] = {}
         self._runner: Optional[web.AppRunner] = None
         self._site: Optional[web.TCPSite] = None
         self._port: int = 0
@@ -156,7 +209,134 @@ class LiveRelayServer:
 
     async def handle_health(self, _request: web.Request) -> web.Response:
         # Deliberately exposes zero room/device info.
-        return web.json_response({"ok": True, "service": "relife-live-relay"})
+        return web.json_response({"ok": True, "service": "relife-live-relay"}, headers=_cors_headers())
+
+    async def push_deal_webhook_message(self, deal_id: str, message: Dict[str, Any]) -> None:
+        viewers = self._webhook_viewers.get(deal_id)
+        if not viewers:
+            return
+        raw = json.dumps({"type": "message", "dealId": deal_id, "message": message}, separators=(",", ":"))
+        dead: List[web.WebSocketResponse] = []
+        for vw in list(viewers):
+            if vw.closed:
+                dead.append(vw)
+                continue
+            try:
+                await asyncio.wait_for(vw.send_str(raw), timeout=2.0)
+            except Exception:
+                dead.append(vw)
+        for d in dead:
+            viewers.discard(d)
+        if not viewers:
+            self._webhook_viewers.pop(deal_id, None)
+
+    async def push_deal_webhook_status(self, deal_id: str, payload: Dict[str, Any]) -> None:
+        viewers = self._webhook_viewers.get(deal_id)
+        if not viewers:
+            return
+        raw = json.dumps({"dealId": deal_id, **payload}, separators=(",", ":"))
+        dead: List[web.WebSocketResponse] = []
+        for vw in list(viewers):
+            if vw.closed:
+                dead.append(vw)
+                continue
+            try:
+                await asyncio.wait_for(vw.send_str(raw), timeout=2.0)
+            except Exception:
+                dead.append(vw)
+        for d in dead:
+            viewers.discard(d)
+        if not viewers:
+            self._webhook_viewers.pop(deal_id, None)
+
+    async def handle_webhook_options(self, _request: web.Request) -> web.Response:
+        return web.Response(status=204, headers=_cors_headers())
+
+    def _extract_webhook_claims(self, request: web.Request) -> Optional[Dict[str, Any]]:
+        token = (
+            request.headers.get("X-Webhook-Token", "")
+            or request.query.get("token", "")
+        ).strip()
+        return verify_deal_webhook_token(token, self._get_secret())
+
+    async def handle_webhook_info(self, request: web.Request) -> web.Response:
+        claims = self._extract_webhook_claims(request)
+        if not claims:
+            return web.json_response({"ok": False, "error": "Unauthorized webhook token."}, status=401, headers=_cors_headers())
+        if self._on_get_deal_webhook is None:
+            return web.json_response({"ok": False, "error": "Webhook service unavailable."}, status=503, headers=_cors_headers())
+        data = await self._on_get_deal_webhook(claims["dealId"], claims["canManage"])
+        return web.json_response(data, headers=_cors_headers())
+
+    async def handle_webhook_create(self, request: web.Request) -> web.Response:
+        claims = self._extract_webhook_claims(request)
+        if not claims or not claims.get("canManage"):
+            return web.json_response({"ok": False, "error": "Only Staff/Midman can create a deal webhook."}, status=403, headers=_cors_headers())
+        if self._on_create_deal_webhook is None:
+            return web.json_response({"ok": False, "error": "Webhook service unavailable."}, status=503, headers=_cors_headers())
+        data = await self._on_create_deal_webhook(claims["dealId"], claims.get("dealName", ""), claims.get("uid", ""))
+        status = 200 if data.get("ok") else int(data.get("status") or 500)
+        return web.json_response(data, status=status, headers=_cors_headers())
+
+    async def handle_webhook_delete(self, request: web.Request) -> web.Response:
+        claims = self._extract_webhook_claims(request)
+        if not claims or not claims.get("canManage"):
+            return web.json_response({"ok": False, "error": "Only Staff/Midman can close a deal webhook."}, status=403, headers=_cors_headers())
+        if self._on_delete_deal_webhook is None:
+            return web.json_response({"ok": False, "error": "Webhook service unavailable."}, status=503, headers=_cors_headers())
+        data = await self._on_delete_deal_webhook(claims["dealId"])
+        return web.json_response(data, headers=_cors_headers())
+
+    async def handle_webhook_ws(self, request: web.Request) -> web.WebSocketResponse:
+        claims = self._extract_webhook_claims(request)
+        if not claims:
+            ws_reject = web.WebSocketResponse()
+            await ws_reject.prepare(request)
+            await ws_reject.close(code=4001, message=b"Unauthorized webhook token")
+            return ws_reject
+
+        deal_id = claims["dealId"]
+        can_manage = bool(claims.get("canManage"))
+        exp_ts = float(claims.get("exp") or 0)
+
+        ws = web.WebSocketResponse(heartbeat=25.0, max_msg_size=16 * 1024)
+        await ws.prepare(request)
+
+        viewers = self._webhook_viewers.setdefault(deal_id, set())
+        while len(viewers) >= MAX_WEBHOOK_VIEWERS_PER_DEAL:
+            oldest = next(iter(viewers))
+            viewers.discard(oldest)
+            try:
+                await oldest.close(code=4003, message=b"Replaced by newer session")
+            except Exception:
+                pass
+        viewers.add(ws)
+
+        try:
+            init_data = (
+                await self._on_get_deal_webhook(deal_id, can_manage)
+                if self._on_get_deal_webhook is not None
+                else {"ok": True, "exists": False, "messages": []}
+            )
+            await ws.send_json({"type": "init", **init_data})
+            async for msg in ws:
+                if time.time() >= exp_ts:
+                    await ws.close(code=4004, message=b"Webhook session expired")
+                    break
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    try:
+                        data = json.loads(msg.data)
+                    except Exception:
+                        continue
+                    if isinstance(data, dict) and data.get("cmd") == "ping":
+                        await ws.send_json({"type": "pong"})
+                elif msg.type in (aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSE):
+                    break
+        finally:
+            viewers.discard(ws)
+            if not viewers:
+                self._webhook_viewers.pop(deal_id, None)
+        return ws
 
     async def handle_device_ws(self, request: web.Request) -> web.WebSocketResponse:
         secret = self._get_secret()
@@ -334,6 +514,11 @@ class LiveRelayServer:
         app.router.add_get("/health", self.handle_health)
         app.router.add_get("/ws/device", self.handle_device_ws)
         app.router.add_get("/ws/view", self.handle_viewer_ws)
+        app.router.add_get("/ws/webhook", self.handle_webhook_ws)
+        app.router.add_route("OPTIONS", "/webhook/{tail:.*}", self.handle_webhook_options)
+        app.router.add_get("/webhook/info", self.handle_webhook_info)
+        app.router.add_post("/webhook/create", self.handle_webhook_create)
+        app.router.add_post("/webhook/delete", self.handle_webhook_delete)
 
         self._runner = web.AppRunner(app)
         await self._runner.setup()
